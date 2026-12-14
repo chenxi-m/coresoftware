@@ -3,7 +3,9 @@
 
 #include <g4main/PHG4SteppingAction.h>
 
+#include <set>
 #include <string>
+#include <tuple>
 
 class G4Step;
 class G4VPhysicalVolume;
@@ -53,6 +55,14 @@ class PHG4TpcSteppingAction : public PHG4SteppingAction
   int m_IsBlackHoleFlag{0};
   int m_UsePrimaryClusterIonization{0};
   int m_UseG4StepsFlag{0};
+  int m_HeedMode{0};
+  bool m_CutChecked{false};
+  // Native G4 IDs are assigned after production. Match a new delta by its
+  // parent and exact birth point, then follow its descendants by native ID.
+  using Birth = std::tuple<int, double, double, double>;
+  std::set<Birth> m_DeltaBirths;
+  std::set<int> m_ReplacedTracks;
+  bool replacedByHeed(const G4Step& step);
 
   std::string m_HitNodeName;
   std::string m_AbsorberNodeName;

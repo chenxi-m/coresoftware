@@ -6,11 +6,13 @@
 #include <g4main/PHG4Detector.h>
 
 #include <limits>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
 class G4LogicalVolume;
+class G4ProductionCuts;
 class G4UserLimits;
 class G4VPhysicalVolume;
 class PHCompositeNode;
@@ -52,6 +54,7 @@ class PHG4TpcDetector : public PHG4Detector
   PHG4TpcDisplayAction *m_DisplayAction {nullptr};
   PHParameters *m_Params {nullptr};
   G4UserLimits *m_G4UserLimits {nullptr};
+  std::unique_ptr<G4ProductionCuts> m_gasCuts;
   int m_ActiveFlag {0};
   int m_AbsorberActiveFlag {0};
   double m_InnerCageRadius {std::numeric_limits<double>::quiet_NaN()};

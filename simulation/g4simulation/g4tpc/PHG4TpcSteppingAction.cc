@@ -1,5 +1,7 @@
 #include "PHG4TpcSteppingAction.h"
 #include "PHG4TpcDetector.h"
+#include "TpcHeedCuts.h"
+#include "TpcHeedSource.h"
 
 #include <g4detectors/PHG4StepStatusDecode.h>
 
@@ -17,6 +19,8 @@
 
 #include <TSystem.h>
 
+#include <Geant4/G4EmProcessSubType.hh>
+#include <Geant4/G4VProcess.hh>
 #include <Geant4/G4ParticleDefinition.hh>
 #include <Geant4/G4ReferenceCountedHandle.hh>  // for G4ReferenceCountedHandle
 #include <Geant4/G4Step.hh>
@@ -49,7 +53,8 @@ PHG4TpcSteppingAction::PHG4TpcSteppingAction(PHG4TpcDetector* detector, const PH
   , m_UsePrimaryClusterIonization(
         m_Params->get_int_param("use_primary_cluster_ionization"))
 {
-  if (std::isfinite(m_Params->get_double_param("steplimits")))
+  m_HeedMode = m_Params->get_int_param("heed_mode");
+  if (m_HeedMode || std::isfinite(m_Params->get_double_param("steplimits")))
   {
     m_UseG4StepsFlag = 1;
   }
@@ -65,6 +70,26 @@ PHG4TpcSteppingAction::~PHG4TpcSteppingAction()
   delete m_Hit;
 }
 //____________________________________________________________________________..
+bool PHG4TpcSteppingAction::replacedByHeed(const G4Step& step)
+{
+  const auto* track = step.GetTrack();
+  const int id = track->GetTrackID();
+  if (track->GetCurrentStepNumber() == 1)
+  {
+    const int parent = track->GetParentID();
+    const auto& v = track->GetVertexPosition();
+    const auto* creator = track->GetCreatorProcess();
+    if (m_ReplacedTracks.count(parent) ||
+        (creator && creator->GetProcessSubType() == fIonisation &&
+         track->GetDefinition()->GetPDGEncoding() == 11 &&
+         m_DeltaBirths.count({parent, v.x(), v.y(), v.z()})))
+    {
+      m_ReplacedTracks.insert(id);
+    }
+  }
+  return m_ReplacedTracks.count(id) != 0;
+}
+
 bool PHG4TpcSteppingAction::UserSteppingAction(const G4Step* aStep, bool /*was_used*/)
 {
   G4TouchableHandle touch = aStep->GetPreStepPoint()->GetTouchableHandle();
@@ -79,6 +104,13 @@ bool PHG4TpcSteppingAction::UserSteppingAction(const G4Step* aStep, bool /*was_u
   // <0 is in tpc support structure (cage, endcaps,...)
 
   int whichactive = m_Detector->IsInTpc(volume);
+  // Track descendants even when their first step is outside the TPC.
+  const bool replaced = m_HeedMode == TpcHeed::Microscopic && replacedByHeed(*aStep);
+  if (whichactive > 0 && m_HeedMode == TpcHeed::Hybrid && !m_CutChecked)
+  {
+    TpcHeed::verifyCut(*aStep);
+    m_CutChecked = true;
+  }
   if (!whichactive)
   {
     return false;
@@ -250,6 +282,32 @@ bool PHG4TpcSteppingAction::UserSteppingAction(const G4Step* aStep, bool /*was_u
               : 0.F);
     }
 
+    bool heedProjectile = false;
+    if (m_HeedMode && whichactive > 0)
+    {
+      m_Hit->set_index_i(pdg_code);
+      m_Hit->set_path_length(aStep->GetStepLength() / cm);
+      heedProjectile = !replaced && TpcHeed::eligible(*m_Hit);
+      const auto role = replaced ? TpcHeed::Role::ReplacedDelta
+                                 : (heedProjectile ? TpcHeed::Role::Projectile : TpcHeed::Role::Deposit);
+      m_Hit->set_hit_type(TpcHeed::tag(m_HeedMode, role));
+      // Keep Geant4 truth. Only the gas response for this cascade is
+      // replaced, and only in direct mode. Never veto an unrelated electron.
+      if (heedProjectile && m_HeedMode == TpcHeed::Microscopic)
+      {
+        for (const auto* child : *aStep->GetSecondaryInCurrentStep())
+        {
+          const auto* process = child->GetCreatorProcess();
+          if (child->GetDefinition()->GetPDGEncoding() == 11 &&
+              process && process->GetProcessSubType() == fIonisation)
+          {
+            const auto& p = child->GetPosition();
+            m_DeltaBirths.emplace(aTrack->GetTrackID(), p.x(), p.y(), p.z());
+          }
+        }
+      }
+    }
+
     // sum up the energy to get total deposited
     m_Hit->set_edep(m_Hit->get_edep() + edep);
     if (whichactive > 0)
@@ -264,7 +322,7 @@ bool PHG4TpcSteppingAction::UserSteppingAction(const G4Step* aStep, bool /*was_u
         m_Hit->set_eion(-1);
       }
     }
-    if (edep > 0 || primary_cluster_eligible_step)
+    if (edep > 0 || primary_cluster_eligible_step || heedProjectile)
     {
       if (G4VUserTrackInformation* p = aTrack->GetUserInformation())
       {
@@ -293,7 +351,7 @@ bool PHG4TpcSteppingAction::UserSteppingAction(const G4Step* aStep, bool /*was_u
       // In the legacy mode, save only hits with energy deposit (or -1 for a
       // geantino). The primary-cluster mode additionally retains eligible
       // charged path segments even when this individual step has zero edep.
-      if (m_Hit->get_edep() || primary_cluster_eligible_step)
+      if (m_Hit->get_edep() || primary_cluster_eligible_step || heedProjectile)
       {
         m_CurrentHitContainer->AddHit(layer_id, m_Hit);
         if (m_Shower)
@@ -349,6 +407,9 @@ bool PHG4TpcSteppingAction::UserSteppingAction(const G4Step* aStep, bool /*was_u
 //____________________________________________________________________________..
 void PHG4TpcSteppingAction::SetInterfacePointers(PHCompositeNode* topNode)
 {
+  m_CutChecked = false;
+  m_DeltaBirths.clear();
+  m_ReplacedTracks.clear();
   m_HitContainer = findNode::getClass<PHG4HitContainer>(topNode, m_HitNodeName);
   m_AbsorberHitContainer = findNode::getClass<PHG4HitContainer>(topNode, m_AbsorberNodeName);
 

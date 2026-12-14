@@ -2,6 +2,7 @@
 #include "PHG4TpcDetector.h"
 #include "PHG4TpcDisplayAction.h"
 #include "PHG4TpcSteppingAction.h"
+#include "TpcHeedSource.h"
 
 #include <g4detectors/PHG4DetectorSubsystem.h>  // for PHG4DetectorSubsystem
 
@@ -41,6 +42,9 @@ PHG4TpcSubsystem::~PHG4TpcSubsystem()
 //_______________________________________________________________________
 int PHG4TpcSubsystem::InitRunSubsystem(PHCompositeNode *topNode)
 {
+  // PHG4Reco does not check subsystem InitRun return codes. Propagate
+  // configuration errors before it can build a detector without active gas.
+  TpcHeed::checkParams(*GetParams());
   PHNodeIterator iter(topNode);
   PHCompositeNode *dstNode = dynamic_cast<PHCompositeNode *>(iter.findFirst("PHCompositeNode", "DST"));
 
@@ -156,6 +160,8 @@ void PHG4TpcSubsystem::SetDefaultParameters()
   // for the optional primary-cluster response in PHG4TpcElectronDrift.
   // Electrons and positrons continue to use the energy-deposit response.
   set_default_int_param("use_primary_cluster_ionization", 0);
+  // Persist the choice with the geometry. Drift must agree with the gas-step tags.
+  set_default_int_param("heed_mode", TpcHeed::Off);  // 1 hybrid, 2 microscopic
 
   // material budget:
   // Cu (all layers): 0.5 oz cu per square foot, 1oz == 0.0347mm --> 0.5 oz ==  0.00347cm/2.

@@ -5,6 +5,7 @@
 #include "PHG4TpcDistortion.h"
 #include "PHG4TpcPadPlane.h"  // for PHG4TpcPadPlane
 #include "TpcClusterBuilder.h"
+#include "TpcHeedSource.h"
 #include "TpcPrimaryIonizationModel.h"
 
 #include <trackbase/ClusHitsVerbosev1.h>
@@ -30,6 +31,10 @@
 #include <g4main/PHG4HitContainer.h>
 #include <g4main/PHG4Particlev3.h>
 #include <g4main/PHG4TruthInfoContainer.h>
+
+#include <phfield/PHField.h>
+#include <phfield/PHFieldConfig.h>
+#include <phfield/PHFieldUtility.h>
 
 #include <phparameter/PHParameterInterface.h>  // for PHParameterIn...
 #include <phparameter/PHParameters.h>
@@ -68,7 +73,9 @@
 #include <format>
 #include <iostream>
 #include <map>      // for _Rb_tree_cons...
+#include <stdexcept>
 #include <utility>  // for pair
+#include <vector>
 
 namespace
 {
@@ -251,6 +258,45 @@ int PHG4TpcElectronDrift::InitRun(PHCompositeNode *topNode)
   }
   const PHParameters *tpcparam = tpcparams->GetParameters(0);
   assert(tpcparam);
+
+  m_heed.reset();
+  m_heedMode = tpcparam->exist_int_param("heed_mode") ? tpcparam->get_int_param("heed_mode") : TpcHeed::Off;
+  if (m_heedMode != TpcHeed::Off)
+  {
+    try
+    {
+      TpcHeed::checkParams(*tpcparam);
+      if (zero_bfield)
+      {
+        throw std::invalid_argument("TPC HEED requires a nonzero magnetic field");
+      }
+      if (!findNode::getClass<PHField>(topNode, PHFieldUtility::GetDSTFieldMapNodeName()) &&
+          !findNode::getClass<PHFieldConfig>(topNode, PHFieldUtility::GetDSTConfigNodeName()))
+      {
+        throw std::runtime_error("No simulation magnetic field or saved FIELD_CONFIG for HEED");
+      }
+      const auto *field = PHFieldUtility::GetFieldMapNode(nullptr, topNode);
+      if (!field)
+      {
+        throw std::runtime_error("Cannot load the HEED magnetic field");
+      }
+      m_heed = std::make_unique<TpcHeed::Source>(m_heedMode, *field, m_heedTableFile, m_heedSeed);
+      m_heedMinR = tpcparam->get_double_param("gas_inner_radius");
+      m_heedMaxR = tpcparam->get_double_param("gas_outer_radius");
+      m_heedMinZ = layergeom->get_CM_halfwidth();
+      std::cout << Name() << " HEED mode " << m_heedMode << " initialized" << std::endl;
+    }
+    catch (const std::exception &error)
+    {
+      std::cerr << Name() << " " << error.what() << std::endl;
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+  }
+  else if (!m_heedTableFile.empty())
+  {
+    std::cerr << Name() << " HEED table specified for non-HEED input" << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
 
   diffusion_long = get_double_param("diffusion_long");
   added_smear_sigma_long = get_double_param("added_smear_long");
@@ -565,6 +611,8 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
     temp_hitsetcontainer->Reset();
   };
 
+  unsigned long long heedSteps = 0, depositSteps = 0, replacedSteps = 0;
+  unsigned long long heedSites = 0, heedElectrons = 0, outsideGas = 0;
   int trkid = -1;
 
   PHG4Hit *prior_g4hit = nullptr;  // used to check for jumps in g4hits;
@@ -579,6 +627,32 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
     if (t0 > max_time)
     {
       continue;
+    }
+
+    const std::vector<TpcHeed::Collision> *collisions = nullptr;
+    try
+    {
+      const auto role = TpcHeed::roleOf(m_heedMode, *hiter->second);
+      if (role == TpcHeed::Role::ReplacedDelta)
+      {
+        ++replacedSteps;
+        continue;
+      }
+      if (role == TpcHeed::Role::Projectile)
+      {
+        collisions = &m_heed->generate(*hiter->second);
+        ++heedSteps;
+        heedSites += collisions->size();
+      }
+      else
+      {
+        ++depositSteps;
+      }
+    }
+    catch (const std::exception &error)
+    {
+      std::cerr << Name() << " G4 hit " << hiter->first << " " << error.what() << std::endl;
+      return Fun4AllReturnCodes::ABORTRUN;
     }
 
     int trkid_new = hiter->second->get_trkid();
@@ -644,7 +718,19 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
     double primary_cluster_mean = 0.0;
     bool use_primary_clusters_for_hit = false;
 
-    if (m_use_primary_cluster_ionization)
+    double stepStartZ = 0.;
+    if (m_heed)
+    {
+      const Acts::Vector3 origin(hiter->second->get_x(0), hiter->second->get_y(0), hiter->second->get_z(0));
+      stepStartZ = m_tGeometry->transformTpcWorldToEnvelope(origin).z();
+    }
+    if (collisions)
+    {
+      // The HEED sites already include the complete electron multiplicity.
+      // Never convert this projectile's Geant4 deposit a second time.
+      n_ionization_sources = collisions->size();
+    }
+    else if (m_use_primary_cluster_ionization)
     {
       const double path_length_cm = hiter->second->get_path_length();
       if (!std::isfinite(path_length_cm))
@@ -694,7 +780,11 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
       std::cout << "  new hit with t0, " << t0 << " g4hitid " << hiter->first
                 << " eion " << eion
                 << " n_ionization_sources " << n_ionization_sources;
-      if (use_primary_clusters_for_hit)
+      if (collisions)
+      {
+        std::cout << " HEED sites";
+      }
+      else if (use_primary_clusters_for_hit)
       {
         std::cout << " primary_cluster_mean " << primary_cluster_mean;
       }
@@ -719,7 +809,7 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
       std::cout << std::endl
                 << "electron drift: g4hit " << hiter->first
                 << " created ionization sources: " << n_ionization_sources;
-      if (!use_primary_clusters_for_hit)
+      if (!use_primary_clusters_for_hit && !collisions)
       {
         std::cout << " from " << eion * 1000000 << " keV";
       }
@@ -736,6 +826,7 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
     //    int notInAcceptance = 0;
     unsigned int ionization_source = 0;
     unsigned int cluster_electrons_remaining = 0;
+    const TpcHeed::Collision *site = nullptr;
     double f = 0.0;
     for (unsigned int i = 0;
          ionization_source < n_ionization_sources ||
@@ -745,7 +836,14 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
       if (cluster_electrons_remaining == 0)
       {
         unsigned int cluster_size = 1;
-        if (use_primary_clusters_for_hit)
+        if (collisions)
+        {
+          site = &collisions->at(ionization_source);
+          cluster_size = site->electrons.size();
+          n_electrons += cluster_size;
+          heedElectrons += cluster_size;
+        }
+        else if (use_primary_clusters_for_hit)
         {
           const double cluster_size_random =
               gsl_ran_flat(RandomGenerator.get(), 0.0, 1.0);
@@ -756,16 +854,24 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
 
         // Choose one creation point uniformly along the stored step chord.
         // Every electron in this primary cluster shares this f value.
-        f = gsl_ran_flat(RandomGenerator.get(), 0.0, 1.0);
+        if (!collisions)
+        {
+          f = gsl_ran_flat(RandomGenerator.get(), 0.0, 1.0);
+        }
         cluster_electrons_remaining = cluster_size;
         ++ionization_source;
+        if (cluster_size == 0)
+        {
+          continue;
+        }
       }
+      const auto *endpoint = site ? &site->electrons[site->electrons.size() - cluster_electrons_remaining] : nullptr;
       --cluster_electrons_remaining;
 
-      const double x_start_glob = hiter->second->get_x(0) + f * (hiter->second->get_x(1) - hiter->second->get_x(0));
-      const double y_start_glob = hiter->second->get_y(0) + f * (hiter->second->get_y(1) - hiter->second->get_y(0));
-      const double z_start_glob = hiter->second->get_z(0) + f * (hiter->second->get_z(1) - hiter->second->get_z(0));
-      const double t_start = hiter->second->get_t(0) + f * (hiter->second->get_t(1) - hiter->second->get_t(0));
+      const double x_start_glob = endpoint ? endpoint->x : hiter->second->get_x(0) + f * (hiter->second->get_x(1) - hiter->second->get_x(0));
+      const double y_start_glob = endpoint ? endpoint->y : hiter->second->get_y(0) + f * (hiter->second->get_y(1) - hiter->second->get_y(0));
+      const double z_start_glob = endpoint ? endpoint->z : hiter->second->get_z(0) + f * (hiter->second->get_z(1) - hiter->second->get_z(0));
+      const double t_start = endpoint ? endpoint->time : hiter->second->get_t(0) + f * (hiter->second->get_t(1) - hiter->second->get_t(0));
 
       Acts::Vector3 start_glob(x_start_glob, y_start_glob, z_start_glob);
       Acts::Vector3 start = m_tGeometry->transformTpcWorldToEnvelope(start_glob); // we drift in tpc envelope coords, where E is in the z direction
@@ -773,6 +879,16 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
       const double x_start = start.x();
       const double y_start = start.y();
       const double z_start = start.z();
+      // Check both microscopic endpoints and fallback deposits. A gas
+      // hit stored as floats can extend just past the readout plane,
+      // which would give a negative drift length in the square root.
+      if (m_heed && !TpcHeed::inGas(std::hypot(x_start, y_start), z_start, stepStartZ,
+                                    m_heedMinR, m_heedMaxR, m_heedMinZ, tpc_length / 2.))
+      {
+        ++outsideGas;
+        ++notReachingReadout;
+        continue;
+      }
       /*
       std::cout << " xg " << x_start_glob << " x " << x_start
 		<<" yg " << y_start_glob << " y " << y_start
@@ -919,7 +1035,7 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
                               side, hiter, ntpad, nthit);
     }  // end loop over electrons for this g4hit
 
-    if (do_ElectronDriftQAHistos)
+    if (do_ElectronDriftQAHistos && n_electrons > 0)
     {
       ratioElectronsRR->Fill((double) (n_electrons - notReachingReadout) / n_electrons);
     }
@@ -968,6 +1084,14 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
     single_hitsetcontainer->Reset();
 
   }  // end loop over g4hits
+
+  if (m_heed && Verbosity() > 0)
+  {
+    std::cout << "TPC_HEED_EVENT mode=" << m_heedMode << " projectile_steps=" << heedSteps
+              << " deposit_steps=" << depositSteps << " replaced_steps=" << replacedSteps
+              << " sites=" << heedSites << " electrons=" << heedElectrons
+              << " outside_gas=" << outsideGas << std::endl;
+  }
 
   // A hit near the end of the event can be followed only by G4 hits rejected
   // by an early-continue condition above. Flush unconditionally so accepted
@@ -1085,6 +1209,11 @@ int PHG4TpcElectronDrift::End(PHCompositeNode * /*topNode*/)
 void PHG4TpcElectronDrift::set_seed(const unsigned int seed)
 {
   gsl_rng_set(RandomGenerator.get(), seed);
+  m_heedSeed = seed;
+  if (m_heed)
+  {
+    m_heed->reseed(seed);
+  }
 }
 
 void PHG4TpcElectronDrift::SetDefaultParameters()

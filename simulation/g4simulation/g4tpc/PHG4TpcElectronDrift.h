@@ -24,6 +24,10 @@
 
 class PHG4TpcPadPlane;
 class PHG4TpcDistortion;
+namespace TpcHeed
+{
+  class Source;
+}
 class PHCompositeNode;
 class TH1;
 class TH2;
@@ -67,6 +71,9 @@ class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
 
   //! random seed
   void set_seed(const unsigned int iseed);
+
+  //! Optional local override for the hybrid HEED payload. Mode comes from G4GEOPARAM_TPC.
+  void set_heed_table_file(const std::string &path) { m_heedTableFile = path; }
 
   //! setup TPC distortion
   void setTpcDistortion(PHG4TpcDistortion *);
@@ -151,6 +158,13 @@ class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
   std::unique_ptr<PHG4TpcPadPlane> padplane;
   std::unique_ptr<PHG4TpcDistortion> m_distortionMap;
   std::unique_ptr<TpcPrimaryIonizationModel> m_primaryIonizationModel;
+  std::unique_ptr<TpcHeed::Source> m_heed;
+  std::string m_heedTableFile;
+  unsigned int m_heedSeed{0};
+  int m_heedMode{0};
+  double m_heedMinR{0.};
+  double m_heedMaxR{0.};
+  double m_heedMinZ{0.};
   std::unique_ptr<TFile> m_outf;
   std::unique_ptr<TFile> EDrift_outf;
 

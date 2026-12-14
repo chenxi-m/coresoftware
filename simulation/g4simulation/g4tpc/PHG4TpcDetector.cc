@@ -1,6 +1,7 @@
 #include "PHG4TpcDetector.h"
 #include "PHG4TpcDefs.h"
 #include "PHG4TpcDisplayAction.h"
+#include "TpcHeedCuts.h"
 
 #include <g4detectors/PHG4CellDefs.h>
 #include <g4detectors/PHG4TpcGeomv2.h>
@@ -29,6 +30,7 @@
 #include <Geant4/G4Material.hh>
 #include <Geant4/G4NistManager.hh>
 #include <Geant4/G4PVPlacement.hh>
+#include <Geant4/G4ProductionCuts.hh>
 #include <Geant4/G4String.hh>  // for G4String
 #include <Geant4/G4SystemOfUnits.hh>
 #include <Geant4/G4ThreeVector.hh>  // for G4ThreeVector
@@ -100,7 +102,11 @@ void PHG4TpcDetector::ConstructMe(G4LogicalVolume *logicWorld)
   // 9th layer cu
 
   double steplimits = m_Params->get_double_param("steplimits") * cm;
-  if (std::isfinite(steplimits) && steplimits > 0)
+  if (m_Params->get_int_param("heed_mode") == 1)
+  {
+    m_G4UserLimits = TpcHeed::makeHybridLimits(steplimits);
+  }
+  else if (std::isfinite(steplimits) && steplimits > 0)
   {
     m_G4UserLimits = new G4UserLimits(steplimits);
   }
@@ -306,12 +312,7 @@ int PHG4TpcDetector::ConstructTpcGasVolume(G4LogicalVolume *tpc_envelope)
   //  std::cout << "south copy no: " << tpc_gas_phys->GetCopyNo() << std::endl;
   m_ActiveVolumeSet.insert(tpc_gas_phys);
 
-#if G4VERSION_NUMBER >= 1033
-  const G4RegionStore *theRegionStore = G4RegionStore::GetInstance();
-  G4Region *tpcregion = theRegionStore->GetRegion("REGION_TPCGAS");
-  tpc_gas_logic->SetRegion(tpcregion);
-  tpcregion->AddRootLogicalVolume(tpc_gas_logic);
-#endif
+  m_gasCuts = TpcHeed::configureGas(*tpc_gas_logic, m_Params->get_int_param("heed_mode"));
   return 0;
 }
 
